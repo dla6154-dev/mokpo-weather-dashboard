@@ -1184,6 +1184,19 @@ AwEHoUQDQgAEo+DpShmPO5b/c+AfQUEtFKhT4oex4ZpdP2jhCAC2kzUmWGYcSZyc
 
         # 특보 1건마다 알림 1개 (tag를 건별로 달리해야 폰에서 서로 덮어쓰지 않음)
         messages = []
+        # 같은 구역·같은 종류의 경보↔주의보 교체는 '해제'+'발표' 2건 대신 '변경' 1건으로 알림
+        changed_pairs = []
+        for nw in [w for w in new_warnings if not w.get("pre")]:
+            ow = next((w for w in removed_warnings if not w.get("pre") and w.get("regId") == nw.get("regId")
+                       and _wrn(w.get("level", "")) == _wrn(nw.get("level", ""))), None)
+            if ow:
+                changed_pairs.append((ow, nw))
+        for ow, nw in changed_pairs:
+            new_warnings = [w for w in new_warnings if w is not nw]
+            removed_warnings = [w for w in removed_warnings if w is not ow]
+            when = _when(nw)
+            messages.append((f"[진도 운항관리] {ow['level']} → {nw['level']} 변경", _zone(nw) + (f"\n{when}" if when else ""),
+                             f"chg-{nw['regId']}-{nw['level']}"))
         for w in new_warnings:
             when = _when(w)
             messages.append((f"[진도 운항관리] {w['level']} 발표", _zone(w) + (f"\n{when}" if when else ""), f"on-{w['regId']}-{w['level']}"))
