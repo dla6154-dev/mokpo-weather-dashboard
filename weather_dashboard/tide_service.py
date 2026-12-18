@@ -4,6 +4,7 @@ import asyncio
 import calendar as _calendar
 import json
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -226,14 +227,19 @@ class TideBuilder:
         """필요한 날짜만 조회해 원천 API 호출량을 제한합니다."""
 
         def _fetch(obs_code: str, station_name: str, req_date: str):
-            try:
-                data = self.client.fetch_tide(obs_code, req_date)
-                items = data.get("body", {}).get("items", {}).get("item", [])
-                if isinstance(items, dict):
-                    items = [items]
-                return station_name, req_date, items
-            except Exception:
-                return station_name, req_date, []
+            # 조사원 API가 몰아서 호출하면 간헐적으로 거절(503 등)하므로 잠시 쉬고 재시도
+            for attempt in range(5):
+                try:
+                    data = self.client.fetch_tide(obs_code, req_date)
+                    items = data.get("body", {}).get("items", {}).get("item", [])
+                    if isinstance(items, dict):
+                        items = [items]
+                    if items:
+                        return station_name, req_date, items
+                except Exception:
+                    pass
+                time.sleep(0.5 * (attempt + 1))
+            return station_name, req_date, []
 
         tasks = [
             (obs_code, station_name, day.strftime("%Y%m%d"))
@@ -242,7 +248,8 @@ class TideBuilder:
         ]
 
         results: dict[str, dict[str, list]] = {}
-        with ThreadPoolExecutor(max_workers=10) as pool:
+        # 동시에 호출하면 조사원 API가 거절해 빈 날짜가 생긴다 → 하나씩 차례로 (한 달 약 10초)
+        with ThreadPoolExecutor(max_workers=1) as pool:
             futures = {pool.submit(_fetch, *t): t for t in tasks}
             for fut in as_completed(futures):
                 station_name, req_date, items = fut.result()
