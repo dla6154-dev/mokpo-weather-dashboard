@@ -880,13 +880,17 @@ AwEHoUQDQgAEo+DpShmPO5b/c+AfQUEtFKhT4oex4ZpdP2jhCAC2kzUmWGYcSZyc
 
     @app.post("/api/push/subscribe")
     async def push_subscribe(request: Request):
+        from .push_zones import clean_zones
         sub = await request.json()
-        await _sb_upsert("push_subscriptions", {
+        row = {
             "endpoint": sub.get("endpoint"),
             "p256dh": sub.get("keys", {}).get("p256dh"),
             "auth": sub.get("keys", {}).get("auth"),
-        }, on_conflict="endpoint")
-        return {"ok": True}
+        }
+        if "zones" in sub:  # 예전 앱은 보내지 않음 → 저장된 구역을 건드리지 않는다
+            row["zones"] = clean_zones(sub["zones"])
+        status = await _sb_upsert("push_subscriptions", row, on_conflict="endpoint")
+        return {"ok": status < 300}
 
     @app.post("/api/push/unsubscribe")
     async def push_unsubscribe(request: Request):
@@ -986,7 +990,7 @@ AwEHoUQDQgAEo+DpShmPO5b/c+AfQUEtFKhT4oex4ZpdP2jhCAC2kzUmWGYcSZyc
         """통보문에서 평수구역·연안바다 제외/해제/발표를 읽어 전국 wrn_zone_status 갱신, 알림 대상 구역은 푸시"""
         import httpx, json as _json
         from .wrn_notice import NOTICE_STNS, ZONE_NAME, SUB_PARENT, parse_notice, build_status
-        PUSH_SUBS = {"S2210500", "S2211400", "S2211200", "S2320400"}
+        from .push_zones import SUB_ZONES, wants_notice
         now = datetime.now(KST)
         yday, today = (now - timedelta(days=1)).strftime("%Y%m%d"), now.strftime("%Y%m%d")
         now_digits = now.strftime("%Y%m%d%H%M")
@@ -1061,7 +1065,7 @@ AwEHoUQDQgAEo+DpShmPO5b/c+AfQUEtFKhT4oex4ZpdP2jhCAC2kzUmWGYcSZyc
             return
         subs = None
         for e in new_events:
-            if e["zone_id"] not in PUSH_SUBS:
+            if e["zone_id"] not in SUB_ZONES:
                 continue
             t = e.get("tmEf", "")
             when = f"{int(t[6:8])}일 {t[8:10]}:{t[10:12]}" if len(t) >= 12 else ""
@@ -1072,8 +1076,10 @@ AwEHoUQDQgAEo+DpShmPO5b/c+AfQUEtFKhT4oex4ZpdP2jhCAC2kzUmWGYcSZyc
             else:
                 title, body = f"[진도 운항관리] {e['level']} 해제", f"{ZONE_NAME[e['zone_id']]}" + (f"\n{when} 해제" if when else "")
             if subs is None:
-                subs = await _sb_get("push_subscriptions?select=endpoint,p256dh,auth")
+                subs = await _sb_get("push_subscriptions?select=endpoint,p256dh,auth,zones")
             for s in subs:
+                if not wants_notice(s, e["zone_id"], e["action"]):
+                    continue
                 await asyncio.to_thread(_send_push, {"endpoint": s["endpoint"], "keys": {"p256dh": s["p256dh"], "auth": s["auth"]}},
                                         title, body, f"sub-{e['zone_id']}-{e['action']}-{e['tmFc']}")
 
@@ -1096,17 +1102,8 @@ AwEHoUQDQgAEo+DpShmPO5b/c+AfQUEtFKhT4oex4ZpdP2jhCAC2kzUmWGYcSZyc
         except Exception as e:
             print(f"통보문 평수구역 갱신 실패: {e}")
 
-        # 알림 대상 구역 (기상청 REG_ID, 평수구역 구분) → 표시 이름
-        PUSH_ZONES = {
-            "S1231500": "전남남부서해앞바다",
-            "S2210500": "전남남부서해앞바다 평수",
-            "S2211400": "전남중부서해앞바다 앞평수",
-            "S1232210": "서해남부남쪽안쪽먼바다",
-            "S2211200": "조도부근 평수구역",
-            "S1322100": "남해서부서쪽먼바다",
-            "S1323100": "제주도북부앞바다",
-            "S2320400": "제주도북부앞바다 연안바다",
-        }
+        from .push_zones import DEFAULT_ZONES, SUB_ZONES, ZONES as PUSH_ZONES, wants_status
+        from .wrn_notice import SUB_PARENT
         LEVEL_TEXT = {"주의": "주의보", "경보": "경보", "예비": "예비특보"}
         PRE_BANDS = {"0259": "00-03", "0559": "03-06", "0859": "06-09", "1159": "09-12", "1459": "12-15", "1759": "15-18",
                      "2059": "18-21", "2359": "21-24", "0558": "00-06", "1158": "06-12", "1758": "12-18", "2358": "18-24", "1458": "12-18"}
@@ -1115,6 +1112,13 @@ AwEHoUQDQgAEo+DpShmPO5b/c+AfQUEtFKhT4oex4ZpdP2jhCAC2kzUmWGYcSZyc
         rows = ((cache[0].get("payload") or {}).get("rows") if isinstance(cache, list) and cache else None)
         if not isinstance(rows, list):
             return {"ok": False, "error": "wb-warning 특보 자료 없음"}
+
+        # 평수구역·연안바다는 wrn_now_data에 없어 통보문으로 계산한 상태(wrn_zone_status)를 쓴다
+        zone_rows = await _sb_get("wrn_zone_status?select=zone_id,warnings&parent_id=not.is.null")
+        if not isinstance(zone_rows, list):
+            return {"ok": False, "error": "wrn_zone_status 자료 없음"}
+        rows = [r for r in rows if r.get("regId") not in SUB_ZONES] + [
+            {**w, "regId": z["zone_id"]} for z in zone_rows if z.get("zone_id") in SUB_ZONES for w in (z.get("warnings") or [])]
 
         # 구역·특보종류·(예비/특보)별 최신 발표만 남기고 해제된 것은 제외
         latest = {}
@@ -1136,7 +1140,7 @@ AwEHoUQDQgAEo+DpShmPO5b/c+AfQUEtFKhT4oex4ZpdP2jhCAC2kzUmWGYcSZyc
                 "pre": r.get("lvl") == "예비",
             })
         warnings.sort(key=lambda w: (w["regId"], w["level"]))
-        current_hash = hashlib.md5(_json.dumps(warnings, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+        current_hash = "v2:" + hashlib.md5(_json.dumps(warnings, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
 
         prev_rows = await _sb_get("warning_snapshot?id=eq.1&select=hash,data")
         prev_hash = prev_rows[0].get("hash", "") if prev_rows else ""
@@ -1157,6 +1161,9 @@ AwEHoUQDQgAEo+DpShmPO5b/c+AfQUEtFKhT4oex4ZpdP2jhCAC2kzUmWGYcSZyc
         cur_keys = {key(w) for w in warnings}
         new_warnings = [w for w in warnings if key(w) not in prev_keys]
         removed_warnings = [w for w in prev_data if key(w) not in cur_keys]
+        if not prev_hash.startswith("v2:"):
+            # 구역을 늘린 뒤 첫 확인: 새로 추가된 구역에 이미 내려져 있던 특보는 알리지 않는다
+            new_warnings = [w for w in new_warnings if w["regId"] in DEFAULT_ZONES and w["regId"] not in SUB_ZONES]
 
         # 예비특보가 같은 종류의 주의보·경보로 바뀐 경우는 '예비특보 해제'로 알리지 않음
         def _wrn(level):
@@ -1196,18 +1203,24 @@ AwEHoUQDQgAEo+DpShmPO5b/c+AfQUEtFKhT4oex4ZpdP2jhCAC2kzUmWGYcSZyc
             removed_warnings = [w for w in removed_warnings if w is not ow]
             when = _when(nw)
             messages.append((f"[진도 운항관리] {ow['level']} → {nw['level']} 변경", _zone(nw) + (f"\n{when}" if when else ""),
-                             f"chg-{nw['regId']}-{nw['level']}"))
+                             f"chg-{nw['regId']}-{nw['level']}", nw["regId"]))
         for w in new_warnings:
             when = _when(w)
-            messages.append((f"[진도 운항관리] {w['level']} 발표", _zone(w) + (f"\n{when}" if when else ""), f"on-{w['regId']}-{w['level']}"))
+            messages.append((f"[진도 운항관리] {w['level']} 발표", _zone(w) + (f"\n{when}" if when else ""), f"on-{w['regId']}-{w['level']}", w["regId"]))
         for w in removed_warnings:
             when = "" if w.get("pre") else await _release_time_text(w.get("regId"))
-            messages.append((f"[진도 운항관리] {w['level']} 해제", _zone(w) + (f"\n{when}" if when else ""), f"off-{w['regId']}-{w['level']}"))
+            if when and w["regId"] in SUB_ZONES:
+                continue  # 평수구역만 따로 해제된 통보문은 _update_wrn_zones에서 이미 알림
+            if not when and not w.get("pre") and w["regId"] in SUB_ZONES:
+                when = await _release_time_text(SUB_PARENT[w["regId"]])
+            messages.append((f"[진도 운항관리] {w['level']} 해제", _zone(w) + (f"\n{when}" if when else ""), f"off-{w['regId']}-{w['level']}", w["regId"]))
 
-        subs = await _sb_get("push_subscriptions?select=endpoint,p256dh,auth")
+        subs = await _sb_get("push_subscriptions?select=endpoint,p256dh,auth,zones")
         sent = 0
-        for title, body, tag in messages:
+        for title, body, tag, zone_id in messages:
             for s in subs:
+                if not wants_status(s, zone_id):
+                    continue
                 ok = await asyncio.to_thread(_send_push, {"endpoint": s["endpoint"], "keys": {"p256dh": s["p256dh"], "auth": s["auth"]}}, title, body, tag)
                 if ok:
                     sent += 1
