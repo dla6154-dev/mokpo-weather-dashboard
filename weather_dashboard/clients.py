@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
@@ -7,6 +8,10 @@ import requests
 
 from .config import AppSettings
 from .ssl_support import configure_ssl_defaults
+
+
+# 요청 실패 문구에는 전체 주소가 들어가고, 그 문구는 공개된 상태 확인 주소로 나가므로 인증키를 가린다.
+_SECRET_PARAM = re.compile(r"((?:auth|service)key=)[^&\s'\")]+", re.IGNORECASE)
 
 
 class WeatherApiClient:
@@ -21,18 +26,24 @@ class WeatherApiClient:
         else:
             self.session.verify = self.settings.ssl_verify
 
+    def _request(self, url: str, **kwargs) -> requests.Response:
+        try:
+            response = self.session.get(url, **kwargs)
+            response.raise_for_status()
+            return response
+        except requests.RequestException as exc:
+            raise RuntimeError(_SECRET_PARAM.sub(r"\1***", str(exc))) from None
+
     def _get_text(self, url: str) -> str:
-        response = self.session.get(url, timeout=self.settings.request_timeout_seconds)
-        response.raise_for_status()
+        response = self._request(url, timeout=self.settings.request_timeout_seconds)
         return response.text
 
     def _get_bytes(self, url: str) -> bytes:
-        response = self.session.get(url, timeout=self.settings.request_timeout_seconds)
-        response.raise_for_status()
+        response = self._request(url, timeout=self.settings.request_timeout_seconds)
         return response.content
 
     def fetch_wrn_now_data_at(self, tm: str | None = None) -> str:
-        response = self.session.get(
+        response = self._request(
             self.WRN_NOW_DATA_URL,
             params={
                 "fe": "f",
@@ -43,7 +54,6 @@ class WeatherApiClient:
             },
             timeout=self.settings.request_timeout_seconds,
         )
-        response.raise_for_status()
         return response.text
 
     def fetch_warning_list(self) -> str:
@@ -65,8 +75,8 @@ class WeatherApiClient:
         else:
             query_parts.append(f"stn={stn}")
         query_parts.append("help=1")
-        query_parts.append(f"authKey={self.settings.kma_pub_auth_key}")
-        return "https://apihub-pub.kma.go.kr/api/typ01/url/sea_obs.php?" + "&".join(query_parts)
+        query_parts.append(f"authKey={self.settings.kma_auth_key}")
+        return "https://apihub.kma.go.kr/api/typ01/url/sea_obs.php?" + "&".join(query_parts)
 
     def fetch_sea_obs(self) -> str:
         return self._get_text(self.build_sea_obs_url())
@@ -76,8 +86,8 @@ class WeatherApiClient:
 
     def fetch_kma_lhaws2(self) -> str:
         return self._get_text(
-            "https://apihub-pub.kma.go.kr/api/typ01/url/kma_lhaws2.php"
-            f"?stn=0&help=1&authKey={self.settings.kma_pub_auth_key}"
+            "https://apihub.kma.go.kr/api/typ01/url/kma_lhaws2.php"
+            f"?stn=0&help=1&authKey={self.settings.kma_auth_key}"
         )
 
     def fetch_kma_buoy(self) -> str:
@@ -89,14 +99,14 @@ class WeatherApiClient:
             query_parts.append(f"tm={tm}")
         query_parts.append(f"stn={stn}")
         query_parts.append("help=1")
-        query_parts.append(f"authKey={self.settings.kma_pub_auth_key}")
-        return "https://apihub-pub.kma.go.kr/api/typ01/url/kma_buoy.php?" + "&".join(query_parts)
+        query_parts.append(f"authKey={self.settings.kma_auth_key}")
+        return "https://apihub.kma.go.kr/api/typ01/url/kma_buoy.php?" + "&".join(query_parts)
 
     def fetch_kma_buoy_at(self, tm: str, stn: str = "0") -> str:
         return self._get_text(self.build_kma_buoy_url(tm=tm, stn=stn))
 
     def fetch_station_info(self, inf: str) -> str:
-        response = self.session.get(
+        response = self._request(
             "https://apihub.kma.go.kr/api/typ01/url/stn_inf.php",
             params={
                 "inf": inf,
@@ -105,21 +115,20 @@ class WeatherApiClient:
             },
             timeout=self.settings.request_timeout_seconds,
         )
-        response.raise_for_status()
         return response.content.decode("cp949", errors="replace")
 
     def fetch_forecast_today(self, now: datetime) -> str:
         tmfc = now.strftime("%Y%m%d%H")
         return self._get_text(
-            "https://apihub-pub.kma.go.kr/api/typ01/url/fct_afs_do.php"
-            f"?reg=&tmfc2={tmfc}&disp=1&help=0&authKey={self.settings.kma_pub_auth_key}"
+            "https://apihub.kma.go.kr/api/typ01/url/fct_afs_do.php"
+            f"?reg=&tmfc2={tmfc}&disp=1&help=0&authKey={self.settings.kma_auth_key}"
         )
 
     def fetch_forecast_fallback(self, now: datetime) -> str:
         base = (now - timedelta(days=2)).strftime("%Y%m%d")
         return self._get_text(
-            "https://apihub-pub.kma.go.kr/api/typ01/url/fct_afs_do.php"
-            f"?reg=&tmfc1={base}05&disp=1&help=0&authKey={self.settings.kma_pub_auth_key}"
+            "https://apihub.kma.go.kr/api/typ01/url/fct_afs_do.php"
+            f"?reg=&tmfc1={base}05&disp=1&help=0&authKey={self.settings.kma_auth_key}"
         )
 
     def fetch_sfc_obs(self, stn: int, tm: str) -> str:
@@ -167,7 +176,7 @@ class WeatherApiClient:
     ) -> bytes:
         """기상청 API 허브의 특보 현황도 이미지를 가져옵니다."""
         tm = now.strftime("%Y%m%d%H%M")
-        response = self.session.get(
+        response = self._request(
             "https://apihub.kma.go.kr/api/typ03/cgi/wrn/nph-wrn7",
             params={
                 "out": "0",
@@ -184,11 +193,10 @@ class WeatherApiClient:
             },
             timeout=self.settings.request_timeout_seconds,
         )
-        response.raise_for_status()
         return response.content
 
     def fetch_tide(self, obs_code: str, req_date: str) -> dict:
-        response = self.session.get(
+        response = self._request(
             "https://apis.data.go.kr/1192136/tideFcstHghLw/GetTideFcstHghLwApiService",
             params={
                 "serviceKey": self.settings.tide_service_key,
@@ -200,7 +208,6 @@ class WeatherApiClient:
             },
             timeout=self.settings.request_timeout_seconds,
         )
-        response.raise_for_status()
         return response.json()
 
     def now(self) -> datetime:

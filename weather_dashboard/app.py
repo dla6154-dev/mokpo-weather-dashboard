@@ -391,7 +391,7 @@ def _build_kma_buoy_compare_context(
     return {
         "requested_at": current.strftime("%Y-%m-%d %H:%M:%S"),
         "request_tm": request_tm,
-        "request_url": _mask_auth_key(request_url, client.settings.kma_pub_auth_key),
+        "request_url": _mask_auth_key(request_url, client.settings.kma_auth_key),
         "sea_obs_latest_hhmm": sea_obs_latest_hhmm,
         "sea_obs_row_count": len(sea_obs_rows),
         "raw_row_count": len(raw_rows),
