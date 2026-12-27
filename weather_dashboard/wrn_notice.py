@@ -15,7 +15,8 @@ NOTICE_STNS = (108, 156, 184)  # 본청, 광주지방기상청, 제주지방기�
 
 
 def _norm(s):
-    return re.sub(r"[\s·.ㆍ]", "", s or "")
+    # 2026-12-25 통보문부터 '전남남부서해앞바다'를 '전남광주남부서해앞바다'로 적는다 → 같은 이름으로 본다
+    return re.sub(r"[\s·.ㆍ]", "", s or "").replace("전남광주", "전남")
 
 
 PARENT_BY_NAME = {_norm(name): pid for pid, name in PARENTS.items()}
@@ -104,6 +105,8 @@ def parse_notice(item):
                 bid = PARENT_BY_NAME.get(_norm(tok))
                 if bid:
                     events.append({**base, "zone_id": bid, "parent_id": None, "action": "base_release"})
+                elif _norm(tok).endswith("바다"):
+                    unparsed.append(tok.strip())  # 해역 이름이 또 바뀌면 기록에 남긴다
     return events, "; ".join(dict.fromkeys(unparsed))
 
 
